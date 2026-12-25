@@ -170,6 +170,15 @@ func (t *Target) Probe(ctx context.Context) (id, rows int, err error) {
 	return t.session.pickChat(ctx)
 }
 
+// Claude Desktop in third-party mode uses a bundled Claude Code renderer.
+// Limit this path to the local Code page, never generic app:// pages.
+func isThirdPartyCodePage(raw string) bool {
+	const base = "app://localhost/epitaxy"
+	path, _, _ := strings.Cut(raw, "?")
+	path, _, _ = strings.Cut(path, "#")
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
 func (s *session) pickChat(ctx context.Context) (id, rows int, err error) {
 	list, err := pagejs.Render("list_webcontents")
 	if err != nil {
@@ -197,8 +206,12 @@ func (s *session) pickChat(ctx context.Context) (id, rows int, err error) {
 		return 0, 0, fmt.Errorf("decode webContents list: %w", err)
 	}
 	var candidates []int
+	local := make(map[int]bool)
 	for _, window := range windows {
 		if isChatWindowURL(window.URL) {
+			if isThirdPartyCodePage(window.URL) {
+				local[window.ID] = true
+			}
 			candidates = append(candidates, window.ID)
 		}
 	}
@@ -213,6 +226,19 @@ func (s *session) pickChat(ctx context.Context) (id, rows int, err error) {
 			}
 		}
 		for _, candidate := range candidates {
+			if local[candidate] {
+				// The sidebar may be collapsed. Verify the actual session bridge
+				// before selecting this window even when it has visible rows.
+				data, checkErr := s.evaluatePage(ctx, candidate, "read_capabilities")
+				if isTransportError(checkErr) {
+					return 0, 0, checkErr
+				}
+				var caps map[string]bool
+				if checkErr != nil || json.Unmarshal(data, &caps) != nil ||
+					!caps["LocalSessions"] || !caps["getSession"] || !caps["sendMessage"] {
+					continue
+				}
+			}
 			result, err := s.evaluatePage(ctx, candidate, "count_rows")
 			if isTransportError(err) {
 				return 0, 0, err
@@ -225,14 +251,14 @@ func (s *session) pickChat(ctx context.Context) (id, rows int, err error) {
 				continue
 			}
 			n, err := strconv.Atoi(text)
-			if err == nil && n > rows {
+			if err == nil && (n > rows || (local[candidate] && id == 0 && n == 0)) {
 				id, rows = candidate, n
 			}
 		}
 		if err := s.checkChatContext(ctx); err != nil {
 			return 0, 0, err
 		}
-		if rows > 0 {
+		if id > 0 {
 			return id, rows, nil
 		}
 	}
@@ -278,6 +304,7 @@ func (s *session) waitForSidebar(ctx context.Context) error {
 // isChatWindowURL reports whether a webContents URL hosts the Claude Code chat
 // UI. macOS and claude.ai builds serve it from claude.ai; recent desktop builds
 // (including the Windows app) load local sessions from app://localhost/.
+// Only the local Code page counts as a chat window, never other app:// pages.
 func isChatWindowURL(raw string) bool {
-	return strings.Contains(raw, "claude"+".ai") || strings.HasPrefix(raw, "app://localhost/")
+	return strings.Contains(raw, "claude"+".ai") || isThirdPartyCodePage(raw)
 }

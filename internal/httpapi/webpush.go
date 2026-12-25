@@ -218,6 +218,12 @@ func dialPush(ctx context.Context, network, address string,
 	if err != nil {
 		return nil, err
 	}
+	// Clash can synthesize both benchmark families. For Apple Web Push
+	// prefer its existing supported IPv4 path for that exact combination.
+	// Do not dial synthetic IPv6 or skip validation of other answers.
+	if host == "web.push.apple.com" && network != "tcp6" {
+		addresses = applePushAddresses(addresses)
+	}
 	for _, ip := range addresses {
 		if !publicPushIP(ip) {
 			return nil, errors.New("push host resolved to a non-public address")
@@ -236,6 +242,26 @@ func dialPush(ctx context.Context, network, address string,
 		}
 	}
 	return nil, lastErr
+}
+
+func applePushAddresses(addrs []netip.Addr) []netip.Addr {
+	v4 := netip.MustParsePrefix("198.18.0.0/15")
+	v6 := netip.MustParsePrefix("2001:2::/48")
+	var ipv4 []netip.Addr
+	for _, ip := range addrs {
+		switch {
+		case v4.Contains(ip.Unmap()):
+			ipv4 = append(ipv4, ip)
+		case v6.Contains(ip):
+			// Only discard these when all other answers are proxy IPv4.
+		default:
+			return addrs
+		}
+	}
+	if len(ipv4) == 0 {
+		return addrs
+	}
+	return ipv4
 }
 
 func publicPushIP(ip netip.Addr) bool {
